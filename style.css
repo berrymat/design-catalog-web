@@ -32,6 +32,13 @@ main { padding: 24px clamp(16px, 4vw, 40px) 64px; max-width: 1500px; margin: 0 a
 .filters label { font-size: 14px; color: var(--soft); display: grid; gap: 3px; }
 .filters .search { flex: 1 1 260px; }
 input, select, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; width: 100%; min-width: 0; }
+/* Our own arrow: the browser's sits too close to the right edge. */
+select {
+  appearance: none; padding-right: 40px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--soft) 50%), linear-gradient(-45deg, transparent 50%, var(--soft) 50%);
+  background-size: 6px 6px; background-repeat: no-repeat;
+  background-position: right 22px center, right 16px center;
+}
 .tabs { display: flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
 .tabs button { border: 0; border-right: 1px solid var(--line); background: none; padding: 8px 14px; cursor: pointer; }
 .tabs button:last-child { border-right: 0; }
