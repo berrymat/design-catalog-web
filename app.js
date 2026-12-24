@@ -1,10 +1,14 @@
 import { backend } from "./backend.js";
+import { request, claudeLink } from "./entry.js";
 const $ = (s) => document.querySelector(s);
 const main = $("#main"), dialog = $("#dialog");
 const STATUS = { designed: "Designed", "in-progress": "In progress", completed: "Completed" };
 const METHOD = { cnc: "CNC", "3d-print": "3D print" };
 const KIND = { sc: "SolidCraft design", stl: "Mesh for printing", "3mf": "Print project", step: "CAD exchange", stp: "CAD exchange", dxf: "Cut drawing", nc: "G-code", gcode: "G-code", svg: "Drawing", py: "Script", pdf: "Document" };
-let state = { designs: [], sync: {}, folder: {} };
+const NOTHING = { designs: [], workshop: { sections: [] }, sync: {}, folder: {} };
+const APP = { sc: "SolidCraft", step: "SolidCraft", stp: "SolidCraft", "3mf": "Bambu Studio", stl: "Bambu Studio" };
+const kindOf = (name) => name.split(".").pop().toLowerCase();
+let state = NOTHING;
 const filter = { q: "", status: "", method: "", material: "" };
 let shownPicture = null;
 
@@ -29,9 +33,9 @@ const showDate = (d) => d ? new Date(d.length === 10 ? d + "T12:00" : d).toLocal
 const bytes = (n) => n < 1e3 ? `${n} B` : n < 1e6 ? `${Math.round(n / 1e3)} KB` : `${(n / 1e6).toFixed(1)} MB`;
 /** A stored picture. It is fetched once it is close to being seen. */
 const nearby = new IntersectionObserver((seen) => { for (const s of seen) if (s.isIntersecting) { nearby.unobserve(s.target); s.target.load(); } }, { rootMargin: "400px" });
-function picture(d, name, alt = "") {
+function picture(d, name, alt = "", at) {
   const img = h("img", { alt });
-  img.load = () => backend.picture(d, d.pictures.find((p) => p.name === name)).then((url) => { img.src = url; }, () => { img.alt = "This picture could not be loaded"; });
+  img.load = () => backend.picture(d, d.pictures.find((p) => p.name === name), at).then((url) => { img.src = url; }, () => { img.alt = "This picture could not be loaded"; });
   nearby.observe(img);
   return img;
 }
@@ -126,18 +130,76 @@ function drawList() {
 }
 
 /* One design */
-const download = attempt(async (d, f) => {
+const download = attempt(async (d, f, at) => {
   toast(`Getting ${f.name}…`);
-  const url = await backend.file(d, f);
+  const url = await backend.file(d, f, at);
   const a = h("a", { href: url, download: f.name }); document.body.append(a); a.click(); a.remove();
   toast(`${f.name} is downloading.`);
 });
+const openFile = (d, name, extra) => attempt(() => api("POST", `designs/${d.id}/open`, { name, ...extra }));
+const fileRow = (d, f, at) => h("li", { className: "file" },
+  h("div", { className: "name" }, h("a", { href: "#", onclick: (e) => { e.preventDefault(); download(d, f, at); } }, f.name),
+    h("small", {}, [KIND[kindOf(f.name)], bytes(f.size), f.modified && showDate(f.modified)].filter(Boolean).join(" · "))),
+  !backend.onMac && h("button", { className: "btn small", type: "button", "aria-label": `Download ${f.name}`, onclick: () => download(d, f, at) }, "Download"),
+  backend.onMac && h("button", { className: "btn small", type: "button", "aria-label": `Open ${f.name}`, onclick: openFile(d, f.name, { at }) }, APP[kindOf(f.name)] ? `Open in ${APP[kindOf(f.name)]}` : "Open"),
+  backend.onMac && h("button", { className: "btn small", type: "button", "aria-label": `Show ${f.name} in Finder`, onclick: openFile(d, f.name, { at, reveal: true }) }, "Show in Finder"));
+
+/* Versions */
+const whatChanged = (v) => v.note || (v.number === 1 ? "First version" : v.changes.map((c) => `${c.name} ${c.change}`).join(", "));
+async function drawVersions(d, box) {
+  let all;
+  try { all = await api("GET", `designs/${d.id}/history`); } catch (e) { return box.replaceChildren(h("p", { className: "none" }, e.message)); }
+  box.replaceChildren(all.length ? h("ul", { className: "list" }, all.map((v, i) => h("li", { className: "file" },
+    h("div", { className: "name" }, whatChanged(v), h("small", {}, `Version ${v.number} · ${showDate(v.date)}${i ? "" : " · current"}`)),
+    i > 0 && h("button", { className: "btn small", type: "button", "aria-label": `View version ${v.number}`, onclick: () => versionDialog(d, v) }, "View")))) : h("p", { className: "none" }, "No versions saved yet."));
+}
+function versionDialog(d, v) {
+  const e = v.entry;
+  open(`${d.name}, version ${v.number}`,
+    h("p", { className: "hint" }, `${showDate(v.date)} · ${whatChanged(v)}`),
+    e.picture && h("div", { className: "stage big" }, picture(e, e.picture, `Version ${v.number}`, v.oid)),
+    [e.summary, e.size].filter(Boolean).map((t) => h("p", {}, t)),
+    h("ul", { className: "list" }, e.files.map((f) => fileRow(e, f, v.oid))),
+    foot(h("button", { className: "btn", type: "button", onclick: () => dialog.close() }, "Close"), h("button", { className: "btn primary", type: "button", onclick: () => changeDialog(d, v) }, "Change from this version")));
+}
+
+/* Changing a design in a Claude session */
+const canOpenClaude = /Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints < 2;
+function changeDialog(d, v) {
+  const here = canOpenClaude && state.folder.designs;
+  const text = (f) => request(d, new FormData(f).get("want"), state.folder, v);
+  form(v ? `Change ${d.name} from version ${v.number}` : `Change ${d.name}`, [
+    h("label", {}, "What do you want to change?", h("textarea", { name: "want", rows: 5, required: true, maxLength: 6000, placeholder: "For example: print these names instead" }),
+      h("span", { className: "hint" }, here ? "This opens a new Claude Code session in your designs folder, with a briefing on this design and your workshop. Read the message there, then send it." : "Claude needs your Mac for this. Your request is saved as a note on this design, and the next session's briefing includes it."))],
+  async (values) => {
+    if (here) { const a = h("a", { href: claudeLink(state.folder.designs, request(d, values.get("want"), state.folder, v)) }); document.body.append(a); a.click(); a.remove(); toast("Opening Claude. If nothing opens, use Copy message instead."); }
+    else { await api("PUT", `designs/${d.id}`, { ...d, notes: [{ date: today(), text: `To change${v ? ` (starting from version ${v.number})` : ""}: ${values.get("want").trim()}` }, ...d.notes] }); await changed(); toast("Saved as a note for your next session."); }
+  }, here ? "Open in Claude" : "Save request",
+  here && h("button", { type: "button", className: "btn copy", onclick: attempt(async (e) => { const f = e.target.form; if (!f.reportValidity()) return; await navigator.clipboard.writeText(text(f)); toast("Copied. Paste it into a new session in your designs folder."); }) }, "Copy message"));
+}
+
+/* Workshop */
+function drawWorkshop() {
+  document.title = "Workshop · Design catalog";
+  const w = state.workshop;
+  main.replaceChildren(h("a", { className: "back", href: "#/" }, "All designs"), h("div", { className: "workshop" },
+    h("div", { className: "head" }, h("h1", {}, "Workshop"), h("button", { className: "btn", onclick: () => workshopDialog(w) }, "Edit")),
+    h("p", { className: "none" }, "Your machines, materials and house rules. Every Claude session gets this page, and adds to it when it learns something that applies to all your designs."),
+    w.sections.map((s) => h("section", {}, h("h2", {}, s.title), h("p", { className: "summary" }, s.text))),
+    !w.sections.length && h("p", { className: "none" }, "Nothing here yet. Add your machines with Edit.")));
+}
+function workshopDialog(w) {
+  const list = rows("Sections", w.sections, (s) => h("div", { className: "row section" }, h("input", { "data-k": "title", value: s.title ?? "", placeholder: "Title", "aria-label": "Section title" }), h("textarea", { "data-k": "text", rows: 7, value: s.text ?? "", "aria-label": "Section text" })), "Add section");
+  form("Edit workshop", [list.view], async () => { await api("PUT", "workshop", { updated: w.updated, sections: list.read() }); await changed(); toast("Changes saved."); }, "Save changes");
+}
+
 function drawDetail(d) {
   document.title = `${d.name} · Design catalog`;
   const pic = d.pictures.some((p) => p.name === shownPicture) ? shownPicture : d.picture;
   const show = (v) => v || h("span", { className: "none" }, "Not recorded");
   const upload = (label) => { const i = h("input", { type: "file", multiple: true, hidden: true, onchange: attempt(async () => { for (const f of i.files) { toast(`Adding ${f.name}…`); const u = await forUpload(f); await api("POST", `designs/${d.id}/files?name=${encodeURIComponent(u.name)}`, u.blob); } await changed(); toast("Added to the catalog."); }) }); return h("span", {}, i, h("button", { className: "btn small", onclick: () => i.click() }, label)); };
-  const openFile = (name, reveal) => attempt(() => api("POST", `designs/${d.id}/open`, { name, reveal }));
+  const past = h("div", {}, h("p", { className: "none" }, "Loading versions…"));
+  drawVersions(d, past);
   main.replaceChildren(
     h("a", { className: "back", href: "#/" }, "All designs"),
     h("div", { className: "detail" },
@@ -150,7 +212,8 @@ function drawDetail(d) {
         h("h1", {}, d.name),
         d.summary && h("p", { className: "summary" }, d.summary),
         h("div", { className: "actions" },
-          d.status !== "completed" && h("button", { className: "btn primary", onclick: () => completeDialog(d) }, "Mark as completed"),
+          h("button", { className: "btn primary", onclick: () => changeDialog(d) }, "Change with Claude"),
+          d.status !== "completed" && h("button", { className: "btn", onclick: () => completeDialog(d) }, "Mark as completed"),
           h("button", { className: "btn", onclick: () => editDialog(d) }, "Edit")),
         h("dl", { className: "titleblock" },
           h("div", {}, h("dt", {}, "Status"), h("dd", { className: d.status === "completed" ? "completed" : "" }, STATUS[d.status])),
@@ -163,12 +226,9 @@ function drawDetail(d) {
         h("section", {}, h("div", { className: "head" }, h("h2", {}, "Notes"), h("button", { className: "btn small", onclick: () => noteDialog(d) }, "Add note")),
           d.notes.length ? h("ul", { className: "list" }, d.notes.map((n) => h("li", { className: "note" }, n.date && h("span", { className: "meta" }, showDate(n.date)), h("p", {}, n.text)))) : h("p", { className: "none" }, "No notes yet.")),
         h("section", {}, h("h2", {}, `Files (${d.files.length})`),
-          d.files.length ? h("ul", { className: "list" }, d.files.map((f) => h("li", { className: "file" },
-            h("div", { className: "name" }, h("a", { href: "#", onclick: (e) => { e.preventDefault(); download(d, f); } }, f.name),
-              h("small", {}, [KIND[f.name.split(".").pop().toLowerCase()], bytes(f.size), f.modified && showDate(f.modified)].filter(Boolean).join(" · "))),
-            !backend.onMac && h("button", { className: "btn small", "aria-label": `Download ${f.name}`, onclick: () => download(d, f) }, "Download"),
-            backend.onMac && h("button", { className: "btn small", "aria-label": `Open ${f.name}`, onclick: openFile(f.name) }, "Open"),
-            backend.onMac && h("button", { className: "btn small", "aria-label": `Show ${f.name} in Finder`, onclick: openFile(f.name, true) }, "Show in Finder")))) : h("p", { className: "none" }, "No files yet.")))));
+          d.files.length ? h("ul", { className: "list" }, d.files.map((f) => fileRow(d, f))) : h("p", { className: "none" }, "No files yet.")),
+        h("section", {}, h("h2", {}, "Versions"), past),
+        h("section", {}, h("h2", {}, "What a new session should know"), d.brief ? h("p", { className: "summary" }, d.brief) : h("p", { className: "none" }, "Nothing yet. Claude adds what it learns when you change this design, and you can write here with Edit.")))));
 }
 
 /* Dialogs */
@@ -203,16 +263,16 @@ function rows(label, items, make, addLabel) {
   const box = h("div", { style: "display:grid;gap:8px" });
   const put = (item) => { const r = make(item); r.append(h("button", { type: "button", className: "btn small", onclick: () => r.remove() }, "Remove")); box.append(r); return r; };
   items.forEach(put);
-  return { box, view: h("fieldset", {}, h("legend", {}, label), box, h("div", {}, h("button", { type: "button", className: "btn small", onclick: () => put({}).querySelector("input,textarea").focus() }, addLabel))) };
+  const read = () => [...box.children].map((x) => Object.fromEntries([...x.querySelectorAll("[data-k]")].map((i) => [i.dataset.k, i.value.trim()])));
+  return { read, view: h("fieldset", {}, h("legend", {}, label), box, h("div", {}, h("button", { type: "button", className: "btn small", onclick: () => put({}).querySelector("input,textarea").focus() }, addLabel))) };
 }
 function editDialog(d) {
-  const e = d ?? { name: "", method: [], material: [], size: "", status: "designed", completed: "", summary: "", links: [], notes: [], match: [] };
+  const e = d ?? { name: "", method: [], material: [], size: "", status: "designed", completed: "", summary: "", brief: "", links: [], notes: [], match: [] };
   const done = h("label", { hidden: e.status !== "completed" }, "Completed on", h("input", { type: "date", name: "completed", value: e.completed }));
   const status = h("select", { name: "status", onchange: () => { done.hidden = status.value !== "completed"; } }, Object.entries(STATUS).map(([v, t]) => h("option", { value: v }, t)));
   status.value = e.status;
   const links = rows("Design pages", e.links, (l) => h("div", { className: "row" }, h("input", { "data-k": "title", value: l.title ?? "", placeholder: "Title", "aria-label": "Link title" }), h("input", { "data-k": "url", type: "url", value: l.url ?? "", placeholder: "https://claude.ai/artifact/…", "aria-label": "Web address" })), "Add link");
   const notes = rows("Notes", e.notes, (n) => h("div", { className: "row note" }, h("input", { "data-k": "date", type: "date", value: n.date ?? today(), "aria-label": "Note date" }), h("textarea", { "data-k": "text", rows: 2, value: n.text ?? "", "aria-label": "Note" })), "Add note");
-  const read = (r) => [...r.box.children].map((x) => Object.fromEntries([...x.querySelectorAll("[data-k]")].map((i) => [i.dataset.k, i.value.trim()])));
   const split = (s, by) => s.split(by).map((x) => x.trim()).filter(Boolean);
   form(d ? `Edit ${d.name}` : "Add design", [
     h("label", {}, "Name", h("input", { name: "name", value: e.name, required: true, maxLength: 120 })),
@@ -220,10 +280,11 @@ function editDialog(d) {
     h("div", { className: "pair" }, h("label", {}, "Material", h("input", { name: "material", value: e.material.join(", ") }), h("span", { className: "hint" }, "Separate several with commas.")), h("label", {}, "Size", h("input", { name: "size", value: e.size }))),
     h("div", { className: "pair" }, h("label", {}, "Status", status), done),
     h("label", {}, "Description", h("textarea", { name: "summary", rows: 3, value: e.summary })),
+    h("label", {}, "What a new session should know", h("textarea", { name: "brief", rows: 6, value: e.brief ?? "" }), h("span", { className: "hint" }, "How this design is built and what worked. Claude keeps this up to date too.")),
     links.view, notes.view,
     h("label", {}, "Files that belong to this design", h("textarea", { name: "match", rows: 2, value: e.match.join("\n") }), h("span", { className: "hint" }, "One per line, as named in the designs folder. * stands for anything, as in cable-tags/*. Scan folder uses this to find new versions."))],
   async (v) => {
-    const body = { name: v.get("name"), method: v.getAll("method"), material: split(v.get("material"), ","), size: v.get("size"), status: v.get("status"), completed: v.get("completed"), summary: v.get("summary"), links: read(links).filter((l) => l.url || l.title), notes: read(notes).filter((n) => n.text), match: split(v.get("match"), "\n"), picture: e.picture, updated: e.updated };
+    const body = { name: v.get("name"), method: v.getAll("method"), material: split(v.get("material"), ","), size: v.get("size"), status: v.get("status"), completed: v.get("completed"), summary: v.get("summary"), brief: v.get("brief"), links: links.read().filter((l) => l.url || l.title), notes: notes.read().filter((n) => n.text), match: split(v.get("match"), "\n"), picture: e.picture, updated: e.updated };
     const saved = d ? await api("PUT", `designs/${d.id}`, body) : await api("POST", "designs", body);
     if (!d) location.hash = `#/d/${saved.id}`;
     await changed(); toast(d ? "Changes saved." : `${saved.name} is in the catalog.`);
@@ -253,6 +314,7 @@ $("#scan").onclick = attempt(async () => {
 });
 
 function draw() {
+  if (location.hash === "#/workshop") return drawWorkshop();
   const id = location.hash.match(/^#\/d\/(.+)$/)?.[1];
   const d = id && state.designs.find((x) => x.id === id);
   if (d) return drawDetail(d);
@@ -260,17 +322,23 @@ function draw() {
   drawList();
 }
 addEventListener("hashchange", () => { shownPicture = null; if ($("#add").hidden) return; draw(); scrollTo(0, 0); });
+// Coming back from Claude or another app: show what was saved meanwhile.
+addEventListener("focus", async () => {
+  if (dialog.open || $("#add").hidden) return;
+  try { const next = await api("GET", "state"); const same = JSON.stringify([next.designs, next.workshop]) === JSON.stringify([state.designs, state.workshop]); if (same || dialog.open) return; state = next; drawSync(); draw(); } catch {}
+});
 async function start() {
   const ready = await backend.ready();
   $("#scan").hidden = !backend.onMac;
   $("#add").hidden = !ready;
   $("#sync").hidden = !ready;
+  $("#workshop").hidden = !ready;
   $("#signout").hidden = backend.onMac || !ready;
   if (!ready) return signIn();
   try { await load(); watchSync(); }
   catch (e) { if (e.signIn) { backend.signOut(); return start().then(() => toast(e.message)); } main.replaceChildren(h("div", { className: "empty" }, h("h2", {}, "The catalog could not be loaded"), h("p", {}, e.message), h("button", { className: "btn", onclick: start }, "Try again"))); }
 }
-$("#signout").onclick = () => { backend.signOut(); state = { designs: [], sync: {}, folder: {} }; start(); };
+$("#signout").onclick = () => { backend.signOut(); state = NOTHING; start(); };
 function signIn() {
   const problem = h("p", { className: "problem", role: "alert", hidden: true });
   const go = h("button", { className: "btn primary" }, "Sign in");

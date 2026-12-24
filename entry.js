@@ -40,6 +40,7 @@ export function cleanFields(input) {
     status,
     completed: status === "completed" ? date(input.completed, "The completion date") : "",
     summary: text(input.summary, 2000),
+    brief: text(input.brief, 12000),
     links,
     notes: (input.notes ?? []).map((n) => ({ date: date(n.date, "A note's date"), text: text(n.text, 5000) })).filter((n) => n.text),
     match: [...new Set((input.match ?? []).map((m) => text(m, 200)).filter(Boolean))],
@@ -66,6 +67,39 @@ export function recordFile(entry, { name, size, source = "", modified = "" }) {
   return { kind, record };
 }
 
+/** The workshop page: titled notes that every session gets. Folder paths are kept as they were. */
+export function editWorkshop(old, input) {
+  if ((input.updated ?? "") !== (old.updated ?? "")) throw new UserError("The workshop page was changed somewhere else since you opened it. Reload the page, then make your change again.", 409);
+  const sections = (input.sections ?? []).slice(0, 30).map((s) => ({ title: text(s.title, 120), text: text(s.text, 8000) })).filter((s) => s.title || s.text);
+  if (sections.some((s) => !s.title)) throw new UserError("Give each section a title.");
+  return { ...old, sections, updated: new Date().toISOString() };
+}
+
+/** Turns the commits of one design (newest first) into versions: the commits that changed its files. */
+export function versions(commits) {
+  const out = [];
+  let before = { files: [] };
+  for (const c of [...commits].reverse()) {
+    if (!c.entry) { before = { files: [] }; continue; }
+    const was = new Map(before.files.map((f) => [f.name, f])), now = new Set(c.entry.files.map((f) => f.name));
+    const changes = [
+      ...c.entry.files.filter((f) => !was.has(f.name)).map((f) => ({ name: f.name, change: "added" })),
+      ...c.entry.files.filter((f) => { const w = was.get(f.name); return w && (w.size !== f.size || w.modified !== f.modified); }).map((f) => ({ name: f.name, change: "changed" })),
+      ...before.files.filter((f) => !now.has(f.name)).map((f) => ({ name: f.name, change: "removed" }))];
+    before = c.entry;
+    const note = /^Version: ([\s\S]+)/.exec(c.message)?.[1].split(/\n\nCo-Authored-By:/)[0].trim();
+    if (changes.length || note) out.push({ number: out.length + 1, oid: c.oid, date: c.date, note: note ?? "", changes, entry: c.entry });
+  }
+  return out.reverse();
+}
+
+const quote = (s) => /^[\w./~-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+/** The first message of a session that changes a design. The briefing itself comes from the command. */
+export const request = (d, want, folders, version) =>
+  `I want to change my design "${d.name}" from my design catalog.\n\nWhat I want: ${want.trim()}\n\nFirst run this for your briefing, and follow it:\nnode ${quote(`${folders.catalog}/catalog.mjs`)} brief ${d.id}${version ? ` --from ${version.oid.slice(0, 10)}` : ""}`;
+/** Opens a draft in the Claude app on this Mac. The person reads it and sends it. */
+export const claudeLink = (folder, prompt) => `claude://code/new?folder=${encodeURIComponent(folder)}&q=${encodeURIComponent(prompt)}`;
+
 /** A new entry, under an id that is not taken. */
 export function newEntry(input, wantedId, taken) {
   const fields = cleanFields(input);
@@ -80,5 +114,5 @@ export function editEntry(old, input) {
   if (input.updated && input.updated !== old.updated)
     throw new UserError("This design was changed somewhere else since you opened it. Reload the page, then make your change again.", 409);
   const picture = old.pictures.some((p) => p.name === input.picture) ? input.picture : old.picture;
-  return { ...old, ...cleanFields(input), picture };
+  return { ...old, ...cleanFields({ ...input, brief: input.brief ?? old.brief }), picture };
 }

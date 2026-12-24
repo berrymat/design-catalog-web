@@ -1,5 +1,5 @@
 // Reads and saves the private catalog repository directly, with the token kept in this browser.
-import { UserError, slug, newEntry, editEntry, recordFile } from "./entry.js";
+import { UserError, slug, newEntry, editEntry, editWorkshop, versions, recordFile } from "./entry.js";
 
 // On localhost, a test server stands in for GitHub.
 const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);
@@ -31,13 +31,22 @@ async function graphql(query, variables, login) {
 const where = (login) => { const [owner, name] = login.repo.split("/"); return { owner, name }; };
 const branch = (login) => login.branch ?? "main";
 
-/** Every entry and the commit they belong to, in one request. */
+let replaced = null; // the commit our last save replaced
+/** Every entry and the commit they belong to. GitHub can answer with the old copy just after a save, so that one is asked for again. */
 async function read(login = saved()) {
-  const { repository: r } = await graphql(`query($owner: String!, $name: String!, $ref: String!, $path: String!) {
+  for (let i = 0; ; i++) {
+    const all = await readOnce(login);
+    if (all.head !== replaced || i >= 8) return all;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+async function readOnce(login) {
+  const { repository: r } = await graphql(`query($owner: String!, $name: String!, $ref: String!, $path: String!, $workshop: String!) {
     repository(owner: $owner, name: $name) {
       ref(qualifiedName: $ref) { target { oid } }
+      workshop: object(expression: $workshop) { ... on Blob { text } }
       object(expression: $path) { ... on Tree { entries { name object { ... on Tree { entries { name object { ... on Blob { text } } } } } } } }
-    } }`, { ...where(login), ref: `refs/heads/${branch(login)}`, path: `${branch(login)}:designs` }, login);
+    } }`, { ...where(login), ref: `refs/heads/${branch(login)}`, path: `${branch(login)}:designs`, workshop: `${branch(login)}:workshop.json` }, login);
   if (!r) throw problem("This token can't see that repository. Check the repository's name and the token's repository access.");
   if (!r.ref) throw problem("That repository has no catalog in it yet.");
   const designs = [];
@@ -45,7 +54,8 @@ async function read(login = saved()) {
     const text = d.object?.entries?.find((e) => e.name === "entry.json")?.object?.text;
     if (text) try { designs.push(JSON.parse(text)); } catch { console.error(`Skipped ${d.name}: its entry is not readable`); }
   }
-  return { head: r.ref.target.oid, designs: designs.sort((a, b) => a.name.localeCompare(b.name)) };
+  const workshop = r.workshop?.text ? JSON.parse(r.workshop.text) : { sections: [], updated: "" };
+  return { head: r.ref.target.oid, workshop, designs: designs.sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
 async function base64(blob) {
@@ -59,8 +69,8 @@ async function commit(change) {
   sync = { state: "syncing", detail: "" };
   try {
     for (let attempt = 0; ; attempt++) {
-      const { head, designs } = await read(login);
-      const { message, entry, additions = [], deletions = [], result } = await change(designs, login);
+      const { head, designs, workshop } = await read(login);
+      const { message, entry, additions = [], deletions = [], result } = await change(designs, login, workshop);
       if (entry) {
         entry.updated = new Date().toISOString();
         additions.push({ path: `designs/${entry.id}/entry.json`, contents: await base64(new Blob([JSON.stringify(entry, null, 2) + "\n"])) });
@@ -68,6 +78,7 @@ async function commit(change) {
       try {
         await graphql(`mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }`,
           { input: { branch: { repositoryNameWithOwner: login.repo, branchName: branch(login) }, expectedHeadOid: head, message: { headline: message }, fileChanges: { additions, deletions } } }, login);
+        replaced = head;
         sync = { state: "synced", detail: "" };
         return result ?? entry;
       } catch (e) { if (!e.stale || attempt >= 3) throw e.stale ? problem("The catalog keeps changing somewhere else. Try again in a moment.") : e; }
@@ -83,10 +94,25 @@ async function paths(login, id) {
   return (r.object?.entries ?? []).flatMap((e) => e.type === "tree" ? e.object.entries.map((f) => `designs/${id}/${e.name}/${f.name}`) : `designs/${id}/${e.name}`);
 }
 
-async function bytes(d, kind, f) {
+/** The versions of a design, from the commits that touched it. */
+async function history(id) {
+  const login = saved(), commits = [];
+  for (let after = null; ;) {
+    const { repository: r } = await graphql(`query($owner: String!, $name: String!, $ref: String!, $dir: String!, $file: String!, $after: String) {
+      repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { target { ... on Commit { history(first: 50, path: $dir, after: $after) {
+        pageInfo { hasNextPage endCursor } nodes { oid message committedDate file(path: $file) { object { ... on Blob { text } } } } } } } } } }`,
+      { ...where(login), ref: `refs/heads/${branch(login)}`, dir: `designs/${id}`, file: `designs/${id}/entry.json`, after }, login);
+    const page = r.ref.target.history;
+    for (const c of page.nodes) { let entry = null; try { entry = JSON.parse(c.file.object.text); } catch {} commits.push({ oid: c.oid, date: c.committedDate, message: c.message, entry }); }
+    if (!page.pageInfo.hasNextPage) return versions(commits);
+    after = page.pageInfo.endCursor;
+  }
+}
+
+async function bytes(d, kind, f, at) {
   const login = saved();
   const path = ["designs", d.id, kind, f.name].map(encodeURIComponent).join("/");
-  const r = await call(`/repos/${login.repo}/contents/${path}?ref=${encodeURIComponent(branch(login))}`, { headers: { accept: "application/vnd.github.raw+json" } });
+  const r = await call(`/repos/${login.repo}/contents/${path}?ref=${encodeURIComponent(at ?? branch(login))}`, { headers: { accept: "application/vnd.github.raw+json" } });
   if (!r.ok) throw problem(`${f.name} could not be loaded from GitHub.`);
   return r.blob();
 }
@@ -109,14 +135,14 @@ export const backend = {
     shown.clear();
     globalThis.caches?.delete(PICTURES).catch(() => {});
   },
-  picture(d, p) {
+  picture(d, p, at) {
     // The size and date are in the key, so a replaced picture is fetched again.
     const key = `${location.origin}/picture/${encodeURIComponent(d.id)}/${encodeURIComponent(p.name)}?${p.size}-${encodeURIComponent(p.modified)}`;
     if (!shown.has(key)) {
       const url = (async () => {
         const cache = await globalThis.caches?.open(PICTURES).catch(() => null);
         const hit = await cache?.match(key);
-        const blob = hit ? await hit.blob() : await bytes(d, "pictures", p);
+        const blob = hit ? await hit.blob() : await bytes(d, "pictures", p, at);
         if (!hit) cache?.put(key, new Response(blob)).catch(() => {});
         return URL.createObjectURL(new Blob([blob], { type: TYPE[p.name.split(".").pop().toLowerCase()] ?? "image/png" }));
       })();
@@ -125,8 +151,8 @@ export const backend = {
     }
     return shown.get(key);
   },
-  async file(d, f) {
-    const url = URL.createObjectURL(new Blob([await bytes(d, "files", f)], { type: "application/octet-stream" }));
+  async file(d, f, at) {
+    const url = URL.createObjectURL(new Blob([await bytes(d, "files", f, at)], { type: "application/octet-stream" }));
     setTimeout(() => URL.revokeObjectURL(url), 60000);
     return url;
   },
@@ -134,8 +160,13 @@ export const backend = {
     const [route, query] = path.split("?");
     const [what, id, sub] = route.split("/");
     if (what === "sync") { if (method === "POST") { await read(); sync = { state: "synced", detail: "" }; } return sync; }
-    if (what === "state") { const { designs } = await read(); sync = { state: "synced", detail: "" }; return { designs, sync, folder: {} }; }
+    if (what === "state") { const { designs, workshop } = await read(); sync = { state: "synced", detail: "" }; return { designs, workshop, sync, folder: workshop.folders ?? {} }; }
+    if (what === "workshop") return commit(async (all, login, old) => {
+      const next = editWorkshop(old, body);
+      return { additions: [{ path: "workshop.json", contents: await base64(new Blob([JSON.stringify(next, null, 2) + "\n"])) }], message: "Catalog: update the workshop page", result: next };
+    });
     if (what !== "designs" || (id && slug(id) !== id)) throw new UserError("Not found.");
+    if (method === "GET" && sub === "history") return history(id);
     if (method === "POST" && !id) return commit((all) => { const entry = newEntry(body, "", (x) => all.some((d) => d.id === x)); return { entry, message: `Catalog: add ${entry.name}` }; });
     if (method === "PUT") return commit((all) => { const entry = editEntry(find(all, id), body); return { entry, message: `Catalog: update ${entry.name}` }; });
     if (method === "DELETE") return commit(async (all, login) => ({ message: `Catalog: remove ${find(all, id).name}`, deletions: (await paths(login, id)).map((p) => ({ path: p })), result: {} }));
