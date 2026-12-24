@@ -40,9 +40,15 @@ export function cleanBuild(b) {
   const path = (v, end) => { const s = text(v, 300); if (!s.endsWith(end) || s.startsWith("/") || s.startsWith("-") || s.split("/").some((x) => !x || x.startsWith("."))) throw new UserError(`“${s}” is not a ${end} file in the designs folder.`); return s; };
   if (b.script) return { script: path(b.script, ".py") };
   const fits = Array.isArray(b.fits) && b.fits.length === 3 && b.fits.every((n) => number(n) > 0) ? b.fits.map(Number) : null;
-  const output = path(b.output, ".3mf");
-  if (output.includes("/")) throw new UserError("The output needs a plain file name.");
-  return { model: path(b.model, ".sc"), output, fits, limits: (b.limits ?? []).map((l) => ({ key: text(l.key, 60), label: text(l.label, 80), min: number(l.min), max: number(l.max), message: text(l.message, 300) })) };
+  const plain = (v) => { const s = path(v, ".3mf"); if (s.includes("/")) throw new UserError("The output needs a plain file name."); return s; };
+  const output = b.output ? plain(b.output) : ""; // no output: the model is not a print
+  const angles = (t) => (Array.isArray(t) && t.length === 3 && t.every((n) => number(n) !== null) ? t.map(Number) : [0, 0, 0]);
+  // What goes in the print file: the model's items by name, and the turn that puts each on its printing side.
+  const parts = (b.parts ?? []).slice(0, 30).map((p) => ({ label: text(p.label, 80), items: (p.items ?? []).map((i) => text(i, 120)).filter(Boolean), turn: angles(p.turn), file: p.file ? plain(p.file) : output, note: text(p.note, 200) })).filter((p) => p.items.length);
+  if (parts.length && !(fits && output)) throw new UserError("Laying parts out needs an output file and the printer's size.");
+  if (parts.length && !parts.some((p) => p.file === output)) throw new UserError(`No part goes in ${output}.`);
+  const cuts = (b.cuts ?? []).slice(0, 30).map((c) => ({ label: text(c.label, 80), body: text(c.body, 120) })).filter((c) => c.body);
+  return { model: path(b.model, ".sc"), output, fits, parts, cuts, limits: (b.limits ?? []).map((l) => ({ key: text(l.key, 60), label: text(l.label, 80), min: number(l.min), max: number(l.max), below: text(l.below, 60), message: text(l.message, 300) })) };
 }
 /** Checks a form's values against its parameters. */
 export function checkValues(parameters, input) {
