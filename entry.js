@@ -20,6 +20,52 @@ const date = (v, label) => {
   return d;
 };
 
+const TYPES = ["number", "text", "list", "choice", "color"];
+const number = (v) => (v === "" || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+/** The parameters a design's page offers. They describe a form; they can't name a command. */
+export function cleanParameters(list) {
+  return (list ?? []).slice(0, 40).map((p) => {
+    const key = text(p.key, 60), type = TYPES.includes(p.type) ? p.type : "text";
+    if (!/^[A-Za-z_]\w*$/.test(key)) throw new UserError(`“${key}” can't be a parameter's name.`);
+    const out = { key, label: text(p.label, 80) || key, type, help: text(p.help, 300), value: p.value };
+    if (type === "number") Object.assign(out, { unit: /^(mm|cm|in|deg)$/.test(p.unit) ? p.unit : "", min: number(p.min), max: number(p.max), step: number(p.step) });
+    if (["choice", "color"].includes(type)) out.options = (p.options ?? []).slice(0, 30).map((o) => ({ value: text(o.value, 60), label: text(o.label, 80), ...(/^#[0-9a-f]{6}$/i.test(o.color) && { color: o.color }) }));
+    out.value = checkValues([out], { [key]: p.value })[key];
+    return out;
+  });
+}
+/** How a design is built: a SolidCraft model or a Python script, both already in the designs folder. */
+export function cleanBuild(b) {
+  if (!b) return null;
+  const path = (v, end) => { const s = text(v, 300); if (!s.endsWith(end) || s.startsWith("/") || s.startsWith("-") || s.split("/").some((x) => !x || x.startsWith("."))) throw new UserError(`“${s}” is not a ${end} file in the designs folder.`); return s; };
+  if (b.script) return { script: path(b.script, ".py") };
+  const fits = Array.isArray(b.fits) && b.fits.length === 3 && b.fits.every((n) => number(n) > 0) ? b.fits.map(Number) : null;
+  const output = path(b.output, ".3mf");
+  if (output.includes("/")) throw new UserError("The output needs a plain file name.");
+  return { model: path(b.model, ".sc"), output, fits, limits: (b.limits ?? []).map((l) => ({ key: text(l.key, 60), label: text(l.label, 80), min: number(l.min), max: number(l.max), message: text(l.message, 300) })) };
+}
+/** Checks a form's values against its parameters. */
+export function checkValues(parameters, input) {
+  const out = {};
+  for (const p of parameters) {
+    const v = input?.[p.key];
+    if (p.type === "number") {
+      const n = number(v);
+      if (n === null) throw new UserError(`${p.label} needs a number.`);
+      if ((p.min !== null && n < p.min) || (p.max !== null && n > p.max)) throw new UserError(`${p.label} must be ${p.min !== null && p.max !== null ? `from ${p.min} to ${p.max}` : p.min !== null ? `${p.min} or more` : `${p.max} or less`}${p.unit ? ` ${p.unit}` : ""}.`);
+      out[p.key] = n;
+    } else if (p.type === "list") {
+      out[p.key] = (Array.isArray(v) ? v : String(v ?? "").split("\n")).map((x) => text(x, 80)).filter(Boolean).slice(0, 200);
+      if (!out[p.key].length) throw new UserError(`${p.label} is empty.`);
+    } else if (p.type === "text") out[p.key] = text(v, 300);
+    else {
+      if (!p.options.some((o) => o.value === String(v))) throw new UserError(`Choose one of the options for ${p.label}.`);
+      out[p.key] = String(v);
+    }
+  }
+  return out;
+}
+
 /** Keeps only known fields, so a request can't write anything else into an entry. */
 export function cleanFields(input) {
   const name = text(input.name, 120);
@@ -43,6 +89,8 @@ export function cleanFields(input) {
     brief: text(input.brief, 12000),
     links,
     notes: (input.notes ?? []).map((n) => ({ date: date(n.date, "A note's date"), text: text(n.text, 5000) })).filter((n) => n.text),
+    parameters: cleanParameters(input.parameters),
+    build: cleanBuild(input.build),
     match: [...new Set((input.match ?? []).map((m) => text(m, 200)).filter(Boolean))],
   };
 }
@@ -114,5 +162,5 @@ export function editEntry(old, input) {
   if (input.updated && input.updated !== old.updated)
     throw new UserError("This design was changed somewhere else since you opened it. Reload the page, then make your change again.", 409);
   const picture = old.pictures.some((p) => p.name === input.picture) ? input.picture : old.picture;
-  return { ...old, ...cleanFields({ ...input, brief: input.brief ?? old.brief }), picture };
+  return { ...old, ...cleanFields({ ...input, brief: input.brief ?? old.brief, parameters: input.parameters ?? old.parameters, build: input.build ?? old.build }), picture };
 }

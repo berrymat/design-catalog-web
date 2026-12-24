@@ -46,6 +46,9 @@ select {
 .tabs button:focus-visible { outline-offset: -3px; }
 .tabs button[aria-pressed=true] { background: var(--ink); color: var(--page); font-weight: 600; }
 
+.count { display: inline-block; min-width: 24px; margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--page); color: var(--soft); font-size: 13px; line-height: 20px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
+.tabs button[aria-pressed=true] .count { background: var(--page); color: var(--ink); }
+
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr)); gap: 20px; }
 .card { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; color: inherit; text-decoration: none; }
 .card:hover { border-color: var(--action); }
@@ -97,6 +100,13 @@ section h2, .dialog h2 { font-size: 19px; margin-bottom: 8px; }
 .file small, .meta { color: var(--soft); font-size: 14px; display: block; }
 .note p { white-space: pre-line; overflow-wrap: anywhere; max-width: 70ch; }
 
+.params { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 16px; padding: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; align-items: start; }
+.params label { display: grid; gap: 4px; font-weight: 600; font-size: 15px; } .params input, .params textarea, .params select { font-weight: 400; }
+.params fieldset { border: 0; padding: 0; margin: 0; min-width: 0; } .params legend { padding: 0 0 6px; font-weight: 600; font-size: 15px; }
+.params > label:has(textarea), .params > .problem, .params > .actions, .params > .hint { grid-column: 1 / -1; } .params > .actions { margin: 0; }
+.swatches { display: grid; gap: 6px; } .params .swatch { display: flex; align-items: center; gap: 9px; font-weight: 400; cursor: pointer; }
+.swatch input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--action); } .chip { width: 18px; height: 18px; border-radius: 4px; border: 1px solid var(--soft); flex: none; }
+.checks, .before { margin: 0; padding: 0 0 0 20px; display: grid; gap: 4px; } .checks { list-style: "✓  "; } .checks ::marker { color: var(--done); }
 .workshop { max-width: 76ch; } .workshop h1 { font-size: 32px; line-height: 1.15; }
 .dialog .stage.big { aspect-ratio: 3 / 2; border-radius: 8px; }
 

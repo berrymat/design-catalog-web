@@ -1,5 +1,5 @@
 import { backend } from "./backend.js";
-import { request, claudeLink } from "./entry.js";
+import { request, claudeLink, checkValues } from "./entry.js";
 const $ = (s) => document.querySelector(s);
 const main = $("#main"), dialog = $("#dialog");
 const STATUS = { designed: "Designed", "in-progress": "In progress", completed: "Completed" };
@@ -103,7 +103,7 @@ function drawGrid() {
   const within = visible(true), found = visible();
   $("#tabs").replaceChildren(...["", "completed", "in-progress", "designed"].map((s) =>
     h("button", { type: "button", "aria-pressed": String(filter.status === s), onclick: () => { filter.status = s; drawGrid(); } },
-      `${s ? STATUS[s] : "All"} ${s ? within.filter((d) => d.status === s).length : within.length}`)));
+      s ? STATUS[s] : "All", h("span", { className: "count" }, String(s ? within.filter((d) => d.status === s).length : within.length)))));
   const narrowed = filter.q || filter.method || filter.material;
   $("#grid").replaceChildren(found.length ? h("div", { className: "grid" }, found.map(card)) : h("div", { className: "empty" },
     !state.designs.length ? [h("h2", {}, "No designs yet"), h("p", {}, backend.onMac ? "Scan your designs folder to fill the catalog, or add a design by hand." : "Add a design by hand, or scan your designs folder with the app on your Mac.")]
@@ -193,6 +193,57 @@ function workshopDialog(w) {
   form("Edit workshop", [list.view], async () => { await api("PUT", "workshop", { updated: w.updated, sections: list.read() }); await changed(); toast("Changes saved."); }, "Save changes");
 }
 
+/* Parameters */
+const drafts = new Map(); // what has been typed but not saved, by design
+function field(p, value, set) {
+  if (p.type === "color") return h("fieldset", {}, h("legend", {}, p.label), h("div", { className: "swatches" }, p.options.map((o) => h("label", { className: "swatch" },
+    h("input", { type: "radio", name: p.key, value: o.value, checked: o.value === value, onchange: () => set(o.value) }), (() => { const c = h("span", { className: "chip" }); c.style.background = o.color ?? "transparent"; return c; })(), o.label))), p.help && h("span", { className: "hint" }, p.help));
+  const on = { oninput: (e) => set(e.target.value) };
+  const input = p.type === "list" ? h("textarea", { rows: Math.min(10, Math.max(4, [value].flat().length)), value: [value].flat().join("\n"), ...on })
+    : p.type === "choice" ? h("select", { onchange: on.oninput }, p.options.map((o) => h("option", { value: o.value, selected: o.value === value }, o.label)))
+    : p.type === "number" ? h("input", { type: "number", value, min: p.min, max: p.max, step: p.step ?? "any", ...on }) : h("input", { value, ...on });
+  const range = p.type === "number" && p.min !== null && p.max !== null ? `${p.min} to ${p.max}${p.unit ? " " + p.unit : ""}` : "";
+  return h("label", {}, p.label + (p.unit ? ` (${p.unit})` : ""), input, (p.help || range) && h("span", { className: "hint" }, [p.help, range].filter(Boolean).join(" ")));
+}
+function parameters(d) {
+  const start = Object.fromEntries(d.parameters.map((p) => [p.key, p.value]));
+  const values = { ...start, ...drafts.get(d.id) };
+  const problem = h("p", { className: "problem", role: "alert", hidden: true });
+  const go = h("button", { className: "btn primary" }, backend.onMac ? "Build" : "Save request");
+  const same = (a, b) => String([a].flat().join("\n")).trim() === String([b].flat().join("\n")).trim();
+  const f = h("form", { className: "params", noValidate: true, onsubmit: async (e) => {
+    e.preventDefault(); problem.hidden = true; go.disabled = true;
+    try {
+      const v = checkValues(d.parameters, values);
+      const changes = d.parameters.filter((p) => !same(v[p.key], p.value)).map((p) => `${p.label}: ${p.options?.find((o) => o.value === v[p.key])?.label ?? [v[p.key]].flat().join(", ")}${p.unit ? " " + p.unit : ""}`);
+      if (!backend.onMac) {
+        if (!changes.length) throw new Error("Change something first.");
+        await api("PUT", `designs/${d.id}`, { ...d, notes: [{ date: today(), text: `To build with: ${changes.join("; ")}` }, ...d.notes] });
+        drafts.delete(d.id); await changed(); return toast("Saved as a note. Build it from the app on your Mac.");
+      }
+      go.textContent = "Building…";
+      builtDialog(d, await api("POST", `designs/${d.id}/build`, v), changes);
+    } catch (err) { problem.textContent = err.message; problem.hidden = false; }
+    finally { go.disabled = false; go.textContent = backend.onMac ? "Build" : "Save request"; }
+  } }, d.parameters.map((p) => field(p, values[p.key], (x) => { values[p.key] = x; drafts.set(d.id, { ...values }); })), problem,
+    h("div", { className: "actions" }, go, h("button", { type: "button", className: "btn", onclick: () => { drafts.delete(d.id); drawDetail(d); } }, "Reset")),
+    h("p", { className: "hint" }, backend.onMac ? "Makes the files and checks them. Nothing is saved until you have seen the result." : "Building needs your Mac. The values are saved as a note on this design."));
+  return h("section", {}, h("h2", {}, "Parameters"), f);
+}
+function builtDialog(d, b, changes) {
+  const url = (n) => `/built/${encodeURIComponent(d.id)}/${encodeURIComponent(n)}?${b.key}`;
+  const act = (name, reveal) => attempt(() => api("POST", `designs/${d.id}/build/open`, { name, reveal }));
+  form(`${d.name}: new build`, [
+    h("div", { className: "stage big" }, h("img", { src: url(b.picture), alt: "The new build" })),
+    h("ul", { className: "checks" }, b.checks.map((c) => h("li", {}, c))),
+    b.before.length > 0 && h("div", {}, h("strong", {}, "Before you print"), h("ul", { className: "before" }, b.before.map((c) => h("li", {}, c)))),
+    h("ul", { className: "list" }, b.files.map((f) => h("li", { className: "file" }, h("div", { className: "name" }, f.name, h("small", {}, [KIND[kindOf(f.name)], bytes(f.size)].filter(Boolean).join(" · "))),
+      h("button", { type: "button", className: "btn small", "aria-label": `Open ${f.name}`, onclick: act(f.name) }, APP[kindOf(f.name)] ? `Open in ${APP[kindOf(f.name)]}` : "Open"),
+      h("button", { type: "button", className: "btn small", "aria-label": `Show ${f.name} in Finder`, onclick: act(f.name, true) }, "Show in Finder")))),
+    h("label", {}, "Name this version", h("input", { name: "note", required: true, maxLength: 500, value: changes.join("; ").slice(0, 200) || "Rebuilt with the same values" }), h("span", { className: "hint" }, "Saving replaces this design's files in your designs folder. The files from before stay under Versions."))].filter(Boolean),
+  async (v) => { await api("POST", `designs/${d.id}/build/save`, { key: b.key, note: v.get("note") }); drafts.delete(d.id); shownPicture = null; await changed(); toast("Saved as a new version."); }, "Save as a version");
+}
+
 function drawDetail(d) {
   document.title = `${d.name} · Design catalog`;
   const pic = d.pictures.some((p) => p.name === shownPicture) ? shownPicture : d.picture;
@@ -207,7 +258,8 @@ function drawDetail(d) {
         h("div", { className: "stage big" }, pic ? picture(d, pic, `${d.name}: ${pic}`) : "No picture yet"),
         d.pictures.length > 1 && h("div", { className: "thumbs" }, d.pictures.map((p) => h("button", { type: "button", "aria-label": `Show ${p.name}`, "aria-pressed": String(p.name === pic), onclick: () => { shownPicture = p.name; drawDetail(d); } }, picture(d, p.name)))),
         h("div", { className: "actions" }, upload("Add pictures or files"),
-          pic && pic !== d.picture && h("button", { className: "btn small", onclick: attempt(async () => { await api("PUT", `designs/${d.id}`, { ...d, picture: pic }); await changed(); }) }, "Use as main picture"))),
+          pic && pic !== d.picture && h("button", { className: "btn small", onclick: attempt(async () => { await api("PUT", `designs/${d.id}`, { ...d, picture: pic }); await changed(); }) }, "Use as main picture")),
+        d.parameters?.length > 0 && parameters(d)),
       h("div", {},
         h("h1", {}, d.name),
         d.summary && h("p", { className: "summary" }, d.summary),
